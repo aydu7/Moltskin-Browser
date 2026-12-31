@@ -356,6 +356,64 @@ def test_sync_bookmarks_keep_personal_entries_inside_managed_folders(data_dir, m
         assert len(ids_4) == len(set(ids_4))
 
 
+def test_sync_bookmarks_preserves_moved_demoted_folder_when_sharing_resumes(tmp_path):
+    path = tmp_path / "Default" / "Bookmarks"
+    work = {"id": "team", "title": "Team", "url": "https://team.example/", "folder": "Work"}
+    ops = {"id": "ops", "title": "Ops", "url": "https://ops.example/", "folder": "Ops"}
+    mine = {
+        "type": "url",
+        "name": "Mine",
+        "url": "https://mine.example/",
+        "id": "91",
+        "guid": "00000000-0000-4000-8000-000000000091",
+        "meta_info": {"tag": "keep"},
+    }
+
+    def sync(*bookmarks):
+        bookmarks_warmup.sync_bookmarks_to_chromium_profile(tmp_path, list(bookmarks))
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    data = sync(work, ops)
+    folder = next(c for c in data["roots"]["bookmark_bar"]["children"] if c["name"] == "Work")
+    managed_guid = folder["guid"]
+    folder["children"].append(mine)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    # Work becomes personal. The user then moves it under Archive in Chromium.
+    data = sync(ops)
+    bar = data["roots"]["bookmark_bar"]["children"]
+    demoted = next(c for c in bar if c["name"] == "Work")
+    bar.remove(demoted)
+    assert demoted["children"] == [mine]
+    assert "moltskin_managed" not in demoted.get("meta_info", {})
+    archive = {
+        "type": "folder",
+        "name": "Archive",
+        "children": [demoted],
+        "id": "110",
+        "guid": "00000000-0000-4000-8000-000000000110",
+    }
+    bar.append(archive)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    restored = dict(work, id="new-team")
+    moved_guid = None
+    for _ in range(2):
+        bar = sync(restored, ops)["roots"]["bookmark_bar"]["children"]
+        assert sorted(c["name"] for c in bar) == ["Archive", "Ops", "Work"]
+        shared = next(c for c in bar if c["name"] == "Work")
+        assert shared["guid"] == managed_guid
+        assert [entry["url"] for entry in shared["children"]] == [work["url"]]
+        personal = next(c for c in bar if c["name"] == "Archive")
+        assert len(personal["children"]) == 1
+        moved = personal["children"][0]
+        if moved_guid is None:
+            moved_guid = moved["guid"]
+            assert moved_guid and moved_guid != managed_guid
+        assert moved["id"] != shared["id"]
+        assert personal == dict(archive, children=[dict(demoted, guid=moved_guid)])
+
+
 def test_window_arrangement_bounds_layouts():
     grid = window_manager.compute_window_bounds(4, layout="grid", screen_width=1600, screen_height=900, gap=10)
     assert len(grid) == 4

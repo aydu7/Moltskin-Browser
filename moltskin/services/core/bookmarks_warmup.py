@@ -133,7 +133,7 @@ def _demote_managed_folder(folder: dict[str, Any], children: list[dict[str, Any]
 
 
 def _extract_personal_subtree(
-    raw_children: Any, ts: str, seen_guids: set[str]
+    raw_children: Any, ts: str, seen_guids: set[str], active_folder_by_guid: dict[str, str]
 ) -> tuple[list[dict[str, Any]], bool]:
     """Recursively retain unmanaged descendants and demote revoked managed folders that hold personal entries."""
     if not isinstance(raw_children, list):
@@ -146,7 +146,7 @@ def _extract_personal_subtree(
         if _is_managed_node(item):
             saw_managed = True
             if item.get("type") == "folder":
-                sub_kept, _ = _extract_personal_subtree(item.get("children"), ts, seen_guids)
+                sub_kept, _ = _extract_personal_subtree(item.get("children"), ts, seen_guids, active_folder_by_guid)
                 if sub_kept:
                     guid = str(item.get("guid") or "")
                     if guid:
@@ -158,21 +158,20 @@ def _extract_personal_subtree(
             continue
 
         guid = str(item.get("guid") or "")
+        if item.get("type") == "folder" and guid in active_folder_by_guid:
+            # A demoted folder moved below the bar is now independent of the
+            # restored top-level folder. Only the latter keeps the managed GUID.
+            guid = str(uuid.uuid4())
+            item = dict(item, guid=guid)
         if guid:
             if guid in seen_guids:
                 continue
             seen_guids.add(guid)
         if item.get("type") == "folder" and isinstance(item.get("children"), list):
-            sub_kept, sub_managed = _extract_personal_subtree(item.get("children"), ts, seen_guids)
-            if sub_managed or len(sub_kept) != len(item["children"]):
-                saw_managed = saw_managed or sub_managed
-                updated = dict(item)
-                updated["children"] = sub_kept
-                kept.append(updated)
-            else:
-                kept.append(item)
-        else:
-            kept.append(item)
+            sub_kept, sub_managed = _extract_personal_subtree(item["children"], ts, seen_guids, active_folder_by_guid)
+            saw_managed = saw_managed or sub_managed
+            item = dict(item, children=sub_kept)
+        kept.append(item)
     return kept, saw_managed
 
 
@@ -270,7 +269,7 @@ def sync_bookmarks_to_chromium_profile(profile_dir: str | Path, bookmarks: list[
             had_managed = True
             if not child_is_folder:
                 continue
-            personal_items, _ = _extract_personal_subtree(child.get("children"), ts, seen_guids)
+            personal_items, _ = _extract_personal_subtree(child.get("children"), ts, seen_guids, active_folder_by_guid)
             matched_folder = active_folder_by_guid.get(child_guid)
             if matched_folder is None:
                 raw_name = str(child.get("name") or "").strip()
@@ -291,7 +290,7 @@ def sync_bookmarks_to_chromium_profile(profile_dir: str | Path, bookmarks: list[
 
         if child_is_folder and child_guid in active_folder_by_guid:
             matched_folder = active_folder_by_guid[child_guid]
-            personal_items, _ = _extract_personal_subtree(child.get("children"), ts, seen_guids)
+            personal_items, _ = _extract_personal_subtree(child.get("children"), ts, seen_guids, active_folder_by_guid)
             existing_managed_folders.setdefault(matched_folder, child)
             if personal_items:
                 preserved_by_folder.setdefault(matched_folder, []).extend(personal_items)
@@ -302,16 +301,10 @@ def sync_bookmarks_to_chromium_profile(profile_dir: str | Path, bookmarks: list[
                 continue
             seen_guids.add(child_guid)
         if child_is_folder and isinstance(child.get("children"), list):
-            sub_kept, sub_managed = _extract_personal_subtree(child.get("children"), ts, seen_guids)
-            if sub_managed or len(sub_kept) != len(child["children"]):
-                had_managed = had_managed or sub_managed
-                updated = dict(child)
-                updated["children"] = sub_kept
-                user_children.append(updated)
-            else:
-                user_children.append(child)
-        else:
-            user_children.append(child)
+            sub_kept, sub_managed = _extract_personal_subtree(child["children"], ts, seen_guids, active_folder_by_guid)
+            had_managed = had_managed or sub_managed
+            child = dict(child, children=sub_kept)
+        user_children.append(child)
 
     if not bookmarks and not had_managed:
         return 0
