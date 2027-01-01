@@ -1084,11 +1084,14 @@ def test_preserve_url_boundaries_across_json_csv_and_xlsx_round_trips(api):
         assert rt_by_name["rt-multi"] == expected_multi, fmt
         assert rt_by_name["rt-empty"] == [], fmt
 
-    # 3. Blank JSON array items and legacy plain-text multi-URL formats (comma / semicolon / whitespace) still work
+    # 3. Blank JSON array items, legacy plain-text multi-URL formats, and plain CSV comma/semicolon URLs all work
     legacy_csv = (
         "name,startup_urls\n"
         "legacy-plain,\"https://a.example/one, https://b.example/two;https://c.example/three\"\n"
         "blank-json-list,\"[\"\"\"\", \"\"   \"\"]\"\n"
+        f"plain-csv-comma,\"{single_comma_url}\"\n"
+        f"plain-csv-semi,\"{semi_comma_url}, {extra_comma_url}\"\n"
+        "double-comma,\"https://a.example/p,,https://b.example/q\"\n"
     )
     prev_leg = api.post("/api/v1/import/table/preview", json={"pasted_text": legacy_csv}).raise_for_status().json()["data"]
     assert prev_leg["summary"]["error_rows"] == 0
@@ -1098,3 +1101,41 @@ def test_preserve_url_boundaries_across_json_csv_and_xlsx_round_trips(api):
         "https://c.example/three",
     ]
     assert prev_leg["rows"][1]["startup_urls"] == []
+    assert prev_leg["rows"][2]["startup_urls"] == [single_comma_url]
+    assert prev_leg["rows"][3]["startup_urls"] == [semi_comma_url, extra_comma_url]
+    assert prev_leg["rows"][4]["startup_urls"] == ["https://a.example/p", "https://b.example/q"]
+
+    # 4. Ordinary URLs without delimiters export as clean human-readable text (not JSON arrays)
+    p_plain = api.post(
+        "/api/v1/profiles",
+        json={"name": "plain-export", "startup_page": "custom", "startup_urls": ["https://www.tiktok.com/"]},
+    ).raise_for_status().json()["data"]
+    p_plain2 = api.post(
+        "/api/v1/profiles",
+        json={"name": "plain-export-multi", "startup_page": "custom", "startup_urls": ["https://a.example", "https://b.example"]},
+    ).raise_for_status().json()["data"]
+    plain_xlsx = api.get(f"/api/v1/export/table?format=xlsx&ids={p_plain['id']},{p_plain2['id']}").raise_for_status().content
+    exported_by_name = {row[0]: row[10] for row in table_import.read_xlsx_bytes(plain_xlsx)[1:]}
+    assert exported_by_name["plain-export"] == "https://www.tiktok.com/"
+    assert exported_by_name["plain-export-multi"] == "https://a.example, https://b.example"
+
+    # 5. Source detection & www. domain_name dedup remain intact when JSON URL aliases are folded
+    zh_moltskin = json.dumps([{"窗口名称": "M1", "所属模块": "社媒运营", "起始页网址": [single_comma_url]}], ensure_ascii=False)
+    prev_zh = api.post("/api/v1/import/table/preview", json={"pasted_text": zh_moltskin}).raise_for_status().json()["data"]
+    assert prev_zh["detected_source"]["id"] == "moltskin"
+    assert prev_zh["rows"][0]["startup_urls"] == [single_comma_url]
+
+    bit_alias = json.dumps(
+        [{"name": "Bit-Alias", "workbenchUrl": single_comma_url, "extOpenUrls": [extra_comma_url], "proxyType": "socks5", "host": "1.2.3.4", "port": 1080}],
+        ensure_ascii=False,
+    )
+    prev_bit = api.post("/api/v1/import/table/preview", json={"pasted_text": bit_alias}).raise_for_status().json()["data"]
+    assert prev_bit["detected_source"]["id"] == "bitbrowser"
+    assert prev_bit["rows"][0]["startup_urls"] == [single_comma_url, extra_comma_url]
+
+    ads_www = json.dumps(
+        [{"name": "Ads-WWW", "domain_name": "tiktok.com", "open_urls": ["https://www.tiktok.com/"]}],
+        ensure_ascii=False,
+    )
+    prev_ads = api.post("/api/v1/import/table/preview", json={"pasted_text": ads_www}).raise_for_status().json()["data"]
+    assert prev_ads["rows"][0]["startup_urls"] == ["https://www.tiktok.com/"]

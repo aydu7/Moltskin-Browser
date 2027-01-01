@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sqlite3
 import uuid
@@ -37,6 +38,8 @@ from .source_parsers import (
     sanitize_mapping,
 )
 from .spreadsheet_io import build_csv_bytes, build_xlsx_bytes
+
+_NEEDS_JSON_URL_EXPORT_RE = re.compile(r"[\s,，;；|]")
 
 
 def _can_auto_webrtc_proxy() -> bool:
@@ -846,7 +849,12 @@ def export_profiles_table(
                 if isinstance(raw_urls, list)
                 else []
             )
-            urls_str = json.dumps(clean_urls, ensure_ascii=False) if clean_urls else ""
+            if not clean_urls:
+                urls_str = ""
+            elif any(_NEEDS_JSON_URL_EXPORT_RE.search(u) or u.startswith("[") for u in clean_urls):
+                urls_str = json.dumps(clean_urls, ensure_ascii=False)
+            else:
+                urls_str = ", ".join(clean_urls)
         except (TypeError, ValueError):
             urls_str = ""
         try:

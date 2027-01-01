@@ -51,7 +51,7 @@ _SOURCE_LABELS: dict[str, str] = {
     "generic": "通用表格",
 }
 
-_URL_SCALAR_SPLIT_RE = re.compile(r"[\s，；|]+|[,;](?=\s|https?://)", re.I)
+_URL_SCALAR_SPLIT_RE = re.compile(r"[\s，；|]+|[,;]+(?=\s|https?://)", re.I)
 _URL_HOSTS_RE = re.compile(r"(?:https?://)?[^/?#]*", re.I)
 _URL_JSON_KEYS = frozenset(_normalize_header_token(key) for key in _HEADER_ALIASES["startup_urls"])
 
@@ -59,9 +59,29 @@ _URL_JSON_KEYS = frozenset(_normalize_header_token(key) for key in _HEADER_ALIAS
 def _url_host_key(raw: str) -> str:
     candidate = raw if "://" in raw else f"https://{raw}"
     try:
-        return (urlparse(candidate).netloc or "").lower()
+        host = (urlparse(candidate).netloc or "").lower()
     except ValueError:
         return ""
+    return host.removeprefix("www.")
+
+
+def split_startup_url_scalar(text: str) -> list[str]:
+    """Split a plain-text startup URL list while preserving commas/semicolons in path/query/fragment."""
+    items: list[str] = []
+    for part in _URL_SCALAR_SPLIT_RE.split(text):
+        part = part.strip()
+        if not part:
+            continue
+        # Legacy lists may omit schemes and spaces ("a.example;b.example").
+        # Keep commas and semicolons inside the last URL's path, query or fragment.
+        prefix = _URL_HOSTS_RE.match(part)[0]
+        hosts = re.split(r"[,;]+", prefix)
+        hosts[-1] += part[len(prefix):]
+        for item in hosts:
+            cleaned = item.strip()
+            if cleaned:
+                items.append(cleaned)
+    return items
 
 
 def _extend_json_url_items(target: list[str], raw_val: Any) -> None:
@@ -90,14 +110,8 @@ def _extend_json_url_items(target: list[str], raw_val: Any) -> None:
                 return
         except ValueError:
             pass
-    for part in _URL_SCALAR_SPLIT_RE.split(text):
-        # Legacy lists may omit schemes and spaces ("a.example;b.example").
-        # Keep commas and semicolons inside the last URL's path, query or fragment.
-        prefix = _URL_HOSTS_RE.match(part)[0]
-        hosts = re.split(r"[,;]+", prefix)
-        hosts[-1] += part[len(prefix):]
-        for item in hosts:
-            _push(item)
+    for item in split_startup_url_scalar(text):
+        _push(item)
 
 
 def _flatten_json_profile_record(rec: dict[str, Any]) -> tuple[dict[str, str], str]:
@@ -139,7 +153,7 @@ def _flatten_json_profile_record(rec: dict[str, Any]) -> tuple[dict[str, str], s
         if text:
             flat[key] = text
 
-    # Detect platform signatures inside raw JSON dict
+    # Detect platform signatures inside raw JSON dict before URL aliases are normalized
     keys_lower = {str(k).lower() for k in rec.keys()}
     if "browserfingerprint" in keys_lower or "fasecretkey" in keys_lower or "proxymethod" in keys_lower:
         hint = "bitbrowser"
@@ -147,6 +161,10 @@ def _flatten_json_profile_record(rec: dict[str, Any]) -> tuple[dict[str, str], s
         hint = "adspower"
     elif "chromium_user_agent" in keys_lower or "startup_urls" in keys_lower:
         hint = "moltskin"
+    else:
+        detected_id = detect_import_source([str(k).strip() for k in rec.keys() if str(k).strip()])["id"]
+        if detected_id != "generic":
+            hint = detected_id
 
     # Extract nested sub-objects first so explicit top-level values still take precedence if set
     bfp = rec.get("browserFingerPrint") or rec.get("browserFingerprint")

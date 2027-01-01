@@ -33,6 +33,7 @@ from .source_parsers import (
     detect_import_source,
     guess_column_mapping,
     sanitize_mapping,
+    split_startup_url_scalar,
 )
 
 
@@ -218,7 +219,7 @@ def _parse_startup_urls_cell(raw: str) -> tuple[list[str], str | None]:
         except ValueError:
             parts = []
     if not parsed_json_list:
-        parts = [p.strip() for p in re.split(r"[\s,，;；|]+", text) if p.strip()]
+        parts = split_startup_url_scalar(text)
     if not parts:
         return [], None
     normalized: list[str] = []
