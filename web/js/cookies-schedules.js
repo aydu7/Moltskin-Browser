@@ -371,6 +371,47 @@ function isSocialPluginActive() {
 
 let editingSchedule = null;
 let editingScheduleVersion = null;
+let editingScheduleOrigTrigger = null;
+
+function formatScheduleOnceInput(rawRunAt, tzMode, customTz) {
+  const trimmed = String(rawRunAt || "").trim();
+  if (!trimmed) {
+    const defOnce = new Date(Date.now() + 3600 * 1000);
+    defOnce.setMinutes(defOnce.getMinutes() - defOnce.getTimezoneOffset());
+    return defOnce.toISOString().slice(0, 16);
+  }
+  const iso = trimmed.replace(/^(\d{4}-\d{2}-\d{2})\s+/, "$1T");
+  if (!/(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(iso)) {
+    return iso.slice(0, 16);
+  }
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) {
+    return iso.slice(0, 16);
+  }
+  if (tzMode === "custom" && customTz) {
+    try {
+      const parts = {};
+      for (const p of new Intl.DateTimeFormat("en-CA", {
+        timeZone: customTz,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      }).formatToParts(dt)) {
+        if (p.type !== "literal") parts[p.type] = p.value;
+      }
+      if (parts.year && parts.month && parts.day && parts.hour && parts.minute) {
+        return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
+      }
+    } catch (_) {
+      // Fall back to local representation if customTz is unrecognized.
+    }
+  }
+  const localDt = new Date(dt.getTime() - dt.getTimezoneOffset() * 60000);
+  return localDt.toISOString().slice(0, 16);
+}
 async function populateScheduleWarmupTemplates(selectedKey = "") {
   const sel = $("scSocialWarmupTpl");
   if (!sel) return;
@@ -404,6 +445,7 @@ function syncScheduleSocialPluginUi(allowLegacy = false) {
 async function openScheduleModal(schedule = null) {
   editingSchedule = schedule && schedule.id ? schedule.id : null;
   editingScheduleVersion = schedule?.version ?? null;
+  editingScheduleOrigTrigger = null;
   $("scheduleModalTitle").textContent = editingSchedule ? "编辑定制化定时任务" : "新建定制化定时任务";
   const act = schedule?.action || "ai_agent";
   syncScheduleSocialPluginUi(act === "social_warmup");
@@ -431,9 +473,10 @@ async function openScheduleModal(schedule = null) {
   $("scTime").value = schedule?.time_of_day || "09:00";
   $("scJitter").value = cfg.jitter_minutes ?? 0;
   $("scMultiTimes").value = Array.isArray(cfg.run_times) && cfg.run_times.length ? cfg.run_times.join(", ") : "09:00, 15:00, 21:00";
-  if ($("scTimezoneMode")) $("scTimezoneMode").value = cfg.timezone_mode || "local";
+  const effTzMode = cfg.timezone_mode || "local";
+  const savedTz = cfg.timezone || "America/Los_Angeles";
+  if ($("scTimezoneMode")) $("scTimezoneMode").value = effTzMode;
   if ($("scCustomTz")) {
-    const savedTz = cfg.timezone || "America/Los_Angeles";
     if (![...$("scCustomTz").options].some((o) => o.value === savedTz)) {
       const opt = document.createElement("option");
       opt.value = savedTz;
@@ -443,9 +486,16 @@ async function openScheduleModal(schedule = null) {
     $("scCustomTz").value = savedTz;
   }
   if ($("scOnceAt")) {
-    const defOnce = new Date(Date.now() + 3600 * 1000);
-    defOnce.setMinutes(defOnce.getMinutes() - defOnce.getTimezoneOffset());
-    $("scOnceAt").value = cfg.run_at ? cfg.run_at.slice(0, 16) : defOnce.toISOString().slice(0, 16);
+    $("scOnceAt").value = formatScheduleOnceInput(cfg.run_at, effTzMode, savedTz);
+  }
+  if (editingSchedule) {
+    editingScheduleOrigTrigger = {
+      mode: schedule?.mode || "daily",
+      hasSavedRunAt: Boolean(String(cfg.run_at || "").trim()),
+      displayedOnceAt: $("scOnceAt") ? $("scOnceAt").value : "",
+      timezoneMode: $("scTimezoneMode") ? $("scTimezoneMode").value : effTzMode,
+      timezone: effTzMode === "custom" ? ($("scCustomTz") ? $("scCustomTz").value : savedTz) : "",
+    };
   }
 
   const days = new Set(schedule?.weekdays || [1, 2, 3, 4, 5, 6, 7]);
@@ -663,6 +713,25 @@ $("saveSchedule").onclick = async () => {
     return toast("请至少勾选 1 个目标分组或窗口", true);
   }
 
+  const effTzMode = $("scTimezoneMode")?.value || "local";
+  const effCustomTz = effTzMode === "custom" ? ($("scCustomTz")?.value || "") : "";
+  const onceVal = $("scOnceAt")?.value || "";
+  let includeRunAt = true;
+  if (editingSchedule && editingScheduleOrigTrigger) {
+    const orig = editingScheduleOrigTrigger;
+    if (mode !== "once") {
+      includeRunAt = false;
+    } else if (
+      orig.mode === "once" &&
+      orig.hasSavedRunAt &&
+      onceVal === orig.displayedOnceAt &&
+      effTzMode === orig.timezoneMode &&
+      effCustomTz === orig.timezone
+    ) {
+      includeRunAt = false;
+    }
+  }
+
   const payload = {
     name,
     action,
@@ -674,10 +743,10 @@ $("saveSchedule").onclick = async () => {
     target_type: targetType,
     target_ids: targetIds,
     task_config: {
-      run_at: $("scOnceAt")?.value || "",
+      ...(includeRunAt ? { run_at: onceVal } : {}),
       run_times: $("scMultiTimes")?.value || "",
-      timezone_mode: $("scTimezoneMode")?.value || "local",
-      timezone: ($("scTimezoneMode")?.value === "custom" ? ($("scCustomTz")?.value || "") : ""),
+      timezone_mode: effTzMode,
+      timezone: effCustomTz,
       jitter_minutes: Number($("scJitter")?.value || 0),
       retry_max_attempts: Number($("scRetryMax")?.value || 0),
       retry_delay_minutes: Number($("scRetryDelay")?.value || 5),

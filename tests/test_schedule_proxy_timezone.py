@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
+from pathlib import Path
+import shutil
+import subprocess
 from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
+import pytest
 
 from moltskin.services.core import db, scheduler, security
 from moltskin.services.core.main import app
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+NODE_BIN = shutil.which("node")
 
 
 def _seed_profile_with_proxy(
@@ -218,3 +226,218 @@ def test_proxy_timezone_once_schedule_waits_for_all_timezones_before_disabling(m
             scheduler.register_action("social_warmup", prev_handler)
         else:
             scheduler.unregister_action("social_warmup")
+
+
+def _run_schedule_modal_edit_in_node(schedule_obj: dict, mutate_js: str) -> dict:
+    """Load real `web/js/cookies-schedules.js` in Node, open the edit modal, apply DOM edits, and capture PATCH."""
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+
+const src = fs.readFileSync("web/js/cookies-schedules.js", "utf8");
+const scheduleInput = JSON.parse(process.argv[1]);
+const mutateCode = process.argv[2];
+
+const elements = new Map();
+function makeEl(id) {
+  return {
+    id,
+    value: "",
+    checked: false,
+    disabled: false,
+    hidden: false,
+    textContent: "",
+    innerHTML: "",
+    style: { display: "" },
+    dataset: {},
+    options: [],
+    appendChild(opt) { this.options.push(opt); },
+    replaceChildren() { this.innerHTML = ""; },
+    addEventListener() {},
+    querySelectorAll(sel) {
+      if (id === "scWeekdays") return this._weekdayInputs || [];
+      return [];
+    },
+  };
+}
+function getEl(id) {
+  if (!elements.has(id)) {
+    const el = makeEl(id);
+    if (id === "scWeekdays") {
+      el._weekdayInputs = [1, 2, 3, 4, 5, 6, 7].map((n) => ({ value: String(n), checked: true }));
+    }
+    if (id === "scCustomTz") {
+      el.options = [{ value: "America/Los_Angeles" }, { value: "Asia/Tokyo" }, { value: "UTC" }];
+    }
+    elements.set(id, el);
+  }
+  return elements.get(id);
+}
+
+const apiCalls = [];
+const ctx = {
+  console,
+  Date,
+  Intl,
+  JSON,
+  Math,
+  Number,
+  Boolean,
+  String,
+  Array,
+  Set,
+  Map,
+  Promise,
+  window: { MOLTSKIN_EXTENSIONS: [] },
+  state: { schedules: [scheduleInput], groups: [], profiles: [] },
+  $: (id) => getEl(id),
+  esc: (s) => String(s ?? ""),
+  icon: () => "",
+  fmtTime: (s) => String(s ?? ""),
+  profileSeq: () => 1,
+  setNavBadge: () => {},
+  openModal: () => {},
+  closeModal: () => {},
+  toast: (msg, isErr) => { if (isErr) throw new Error("toast error: " + msg); },
+  askConfirm: async () => true,
+  refresh: async () => {},
+  api: async (path, opts) => {
+    apiCalls.push({ path, method: (opts && opts.method) || "GET", body: opts && opts.body ? JSON.parse(opts.body) : null });
+    return path === "/schedules" ? [] : { items: [] };
+  },
+  document: {
+    createElement: () => ({ value: "", textContent: "", hidden: false, disabled: false }),
+    querySelector: () => ({ hidden: false, disabled: false }),
+    querySelectorAll: () => [],
+  },
+};
+
+vm.runInNewContext(src, ctx);
+(async () => {
+  await ctx.openScheduleModal(scheduleInput);
+  const displayedOnceAt = getEl("scOnceAt").value;
+  vm.runInNewContext(mutateCode, { $: ctx.$ });
+  await getEl("saveSchedule").onclick();
+  const patch = apiCalls.find((c) => c.method === "PATCH");
+  console.log(JSON.stringify({ displayedOnceAt, patch }));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [NODE_BIN, "-e", script, json.dumps(schedule_obj, ensure_ascii=False), mutate_js],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.skipif(not NODE_BIN, reason="node not installed")
+def test_schedule_modal_rename_preserves_offset_and_seconds_instant(monkeypatch, tmp_path):
+    monkeypatch.setattr(db.config, "DB_PATH", tmp_path / "moltskin.db")
+    db.init_db()
+    tok = security.get_token()
+    with TestClient(app, headers={"Authorization": f"Bearer {tok}"}) as client:
+        # 1. Offset-aware `run_at` with seconds: 10:00:45 UTC == 19:00:45 Asia/Tokyo (+09:00)
+        created = (
+            client.post(
+                "/api/v1/schedules",
+                json={
+                    "name": "tokyo-close",
+                    "action": "ai_agent",
+                    "mode": "once",
+                    "time_of_day": "09:00",
+                    "target_type": "all",
+                    "target_ids": [],
+                    "task_config": {
+                        "agent_prompt": "Check inbox",
+                        "timezone_mode": "custom",
+                        "timezone": "Asia/Tokyo",
+                        "run_at": "2099-01-05T10:00:45+00:00",
+                    },
+                },
+            )
+            .raise_for_status()
+            .json()["data"]
+        )
+        sid = created["id"]
+        assert created["next_run_at"] == "2099-01-05T19:00:45+09:00"
+
+        def _load_row():
+            with db.session() as conn:
+                return scheduler.load_schedule(conn.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone())
+
+        assert scheduler._due(_load_row(), now=datetime(2099, 1, 5, 1, 0, tzinfo=timezone.utc)) is False
+
+        # Only rename in the modal -> displays 19:00 Tokyo time, omits `run_at` on PATCH, preserves exact instant
+        out_rename = _run_schedule_modal_edit_in_node(created, '$("scName").value = "renamed";')
+        assert out_rename["displayedOnceAt"] == "2099-01-05T19:00"
+        assert "run_at" not in out_rename["patch"]["body"]["task_config"]
+
+        after_rename = (
+            client.patch(f"/api/v1/schedules/{sid}", json=out_rename["patch"]["body"])
+            .raise_for_status()
+            .json()["data"]
+        )
+        assert after_rename["name"] == "renamed"
+        assert after_rename["task_config"]["run_at"] == "2099-01-05T10:00:45+00:00"
+        assert after_rename["next_run_at"] == "2099-01-05T19:00:45+09:00"
+        assert scheduler._due(_load_row(), now=datetime(2099, 1, 5, 1, 0, tzinfo=timezone.utc)) is False
+        assert scheduler._due(_load_row(), now=datetime(2099, 1, 5, 10, 1, tzinfo=timezone.utc)) is True
+
+        # Only toggle permission (`publish = true`) -> still preserves exact offset and seconds
+        out_perm = _run_schedule_modal_edit_in_node(after_rename, '$("scPermPublish").checked = true;')
+        assert "run_at" not in out_perm["patch"]["body"]["task_config"]
+        after_perm = (
+            client.patch(f"/api/v1/schedules/{sid}", json=out_perm["patch"]["body"])
+            .raise_for_status()
+            .json()["data"]
+        )
+        assert after_perm["permissions"]["publish"] is True
+        assert after_perm["task_config"]["run_at"] == "2099-01-05T10:00:45+00:00"
+        assert after_perm["next_run_at"] == "2099-01-05T19:00:45+09:00"
+
+        # Explicitly edit `#scOnceAt` -> sends new `run_at` in Asia/Tokyo and updates `next_run_at`
+        out_retime = _run_schedule_modal_edit_in_node(after_perm, '$("scOnceAt").value = "2099-01-05T21:15";')
+        assert out_retime["patch"]["body"]["task_config"]["run_at"] == "2099-01-05T21:15"
+        after_retime = (
+            client.patch(f"/api/v1/schedules/{sid}", json=out_retime["patch"]["body"])
+            .raise_for_status()
+            .json()["data"]
+        )
+        assert after_retime["next_run_at"] == "2099-01-05T21:15:00+09:00"
+
+        # 2. Naive `run_at` input (no offset) preserves wall-clock time on rename and updates when edited
+        naive_sched = (
+            client.post(
+                "/api/v1/schedules",
+                json={
+                    "name": "naive-tokyo",
+                    "action": "stop",
+                    "mode": "once",
+                    "time_of_day": "09:00",
+                    "target_type": "all",
+                    "target_ids": [],
+                    "task_config": {
+                        "timezone_mode": "custom",
+                        "timezone": "Asia/Tokyo",
+                        "run_at": "2099-01-06T14:30",
+                    },
+                },
+            )
+            .raise_for_status()
+            .json()["data"]
+        )
+        out_naive = _run_schedule_modal_edit_in_node(naive_sched, '$("scName").value = "naive-renamed";')
+        assert out_naive["displayedOnceAt"] == "2099-01-06T14:30"
+        after_naive = (
+            client.patch(f"/api/v1/schedules/{naive_sched['id']}", json=out_naive["patch"]["body"])
+            .raise_for_status()
+            .json()["data"]
+        )
+        assert after_naive["name"] == "naive-renamed"
+        assert after_naive["task_config"]["run_at"] == "2099-01-06T14:30"
+        assert after_naive["next_run_at"] == "2099-01-06T14:30:00+09:00"
