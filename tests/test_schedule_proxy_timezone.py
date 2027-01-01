@@ -14,6 +14,8 @@ import pytest
 
 from moltskin.services.core import db, scheduler, security
 from moltskin.services.core.main import app
+from moltskin.services.routers.common import ScheduleCreate, ScheduleUpdate
+from moltskin.services.routers.schedules import create_schedule_record, list_schedule_records, update_schedule_record
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NODE_BIN = shutil.which("node")
@@ -375,7 +377,7 @@ def test_schedule_modal_rename_preserves_offset_and_seconds_instant(monkeypatch,
         # Only rename in the modal -> displays 19:00 Tokyo time, omits `run_at` on PATCH, preserves exact instant
         out_rename = _run_schedule_modal_edit_in_node(created, '$("scName").value = "renamed";')
         assert out_rename["displayedOnceAt"] == "2099-01-05T19:00"
-        assert "run_at" not in out_rename["patch"]["body"]["task_config"]
+        assert not {"run_at", "timezone_mode", "timezone"}.intersection(out_rename["patch"]["body"]["task_config"])
 
         after_rename = (
             client.patch(f"/api/v1/schedules/{sid}", json=out_rename["patch"]["body"])
@@ -390,7 +392,7 @@ def test_schedule_modal_rename_preserves_offset_and_seconds_instant(monkeypatch,
 
         # Only toggle permission (`publish = true`) -> still preserves exact offset and seconds
         out_perm = _run_schedule_modal_edit_in_node(after_rename, '$("scPermPublish").checked = true;')
-        assert "run_at" not in out_perm["patch"]["body"]["task_config"]
+        assert not {"run_at", "timezone_mode", "timezone"}.intersection(out_perm["patch"]["body"]["task_config"])
         after_perm = (
             client.patch(f"/api/v1/schedules/{sid}", json=out_perm["patch"]["body"])
             .raise_for_status()
@@ -409,6 +411,13 @@ def test_schedule_modal_rename_preserves_offset_and_seconds_instant(monkeypatch,
             .json()["data"]
         )
         assert after_retime["next_run_at"] == "2099-01-05T21:15:00+09:00"
+
+        # Explicitly changing the zone must still submit the displayed wall time.
+        zone_edit = _run_schedule_modal_edit_in_node(after_retime, '$("scCustomTz").value = "UTC";')
+        zone_patch = zone_edit["patch"]["body"]
+        assert zone_patch["task_config"]["run_at"] == "2099-01-05T21:15"
+        changed = client.patch(f"/api/v1/schedules/{sid}", json=zone_patch).raise_for_status().json()["data"]
+        assert changed["next_run_at"] == "2099-01-05T21:15:00+00:00"
 
         # 2. Naive `run_at` input (no offset) preserves wall-clock time on rename and updates when edited
         naive_sched = (
@@ -441,3 +450,62 @@ def test_schedule_modal_rename_preserves_offset_and_seconds_instant(monkeypatch,
         assert after_naive["name"] == "naive-renamed"
         assert after_naive["task_config"]["run_at"] == "2099-01-06T14:30"
         assert after_naive["next_run_at"] == "2099-01-06T14:30:00+09:00"
+
+
+@pytest.mark.skipif(not NODE_BIN, reason="node not installed")
+@pytest.mark.parametrize("offset", ["Z", "+00", "-04", "+0530", "+00:00:00", "+05:30:50", "-013030", "+02:00:45.5"])
+def test_schedule_modal_displays_backend_iso_offsets(offset):
+    run_at = "2099-01-05T10:00:45" + offset
+    schedule = {
+        "id": "once-offset",
+        "name": "original",
+        "action": "stop",
+        "mode": "once",
+        "task_config": {"timezone_mode": "custom", "timezone": "Asia/Tokyo", "run_at": run_at},
+    }
+    expected = scheduler.parse_run_at(run_at).astimezone(ZoneInfo("Asia/Tokyo"))
+    edit = _run_schedule_modal_edit_in_node(schedule, '$("scName").value = "renamed";')
+    assert edit["displayedOnceAt"] == expected.strftime("%Y-%m-%dT%H:%M")
+    assert "run_at" not in edit["patch"]["body"]["task_config"]
+
+
+@pytest.mark.skipif(not NODE_BIN, reason="node not installed")
+def test_schedule_modal_rename_preserves_partial_proxy_runs(data_dir, monkeypatch):
+    db.init_db()
+    _seed_profile_with_proxy("uk", "London", browser_tz="Europe/London")
+    _seed_profile_with_proxy("la", "LA", browser_tz="America/Los_Angeles")
+    ran = []
+
+    def record_run(schedule, profile, cfg, perms, lease):
+        ran.append(profile["id"])
+        return "ok"
+
+    monkeypatch.setitem(scheduler._PLUGIN_ACTIONS, "social_warmup", record_run)
+    created = create_schedule_record(
+        ScheduleCreate(
+            name="original",
+            action="social_warmup",
+            mode="once",
+            time_of_day="09:00",
+            target_type="all",
+            task_config={"run_at": "2099-01-05T10:00", "timezone_mode": "custom", "timezone": "Asia/Tokyo"},
+        )
+    )
+    sid = created["id"]
+    # A partial API update keeps the previous custom zone hidden in proxy mode.
+    switched = update_schedule_record(sid, ScheduleUpdate(task_config={"timezone_mode": "proxy"}))
+    assert switched["task_config"]["timezone"] == "Asia/Tokyo"
+    london = datetime(2099, 1, 5, 10, 1, tzinfo=timezone.utc)
+    scheduler.run_schedule(switched, scheduled_only=True, now=london)
+    assert ran == ["uk"]
+
+    (before,) = list_schedule_records()
+    edit = _run_schedule_modal_edit_in_node(before, '$("scName").value = "renamed";')
+    after = update_schedule_record(sid, ScheduleUpdate(**edit["patch"]["body"]))
+    assert after["name"] == "renamed"
+    assert not scheduler._due(after, now=london)
+    assert after["last_run_at"] == before["last_run_at"]
+    assert after["next_run_at"] == before["next_run_at"]
+    assert not {"run_at", "timezone_mode", "timezone"}.intersection(edit["patch"]["body"]["task_config"])
+    scheduler.run_schedule(after, scheduled_only=True, now=london.replace(hour=18))
+    assert ran == ["uk", "la"]

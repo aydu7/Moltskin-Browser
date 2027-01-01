@@ -381,10 +381,15 @@ function formatScheduleOnceInput(rawRunAt, tzMode, customTz) {
     return defOnce.toISOString().slice(0, 16);
   }
   const iso = trimmed.replace(/^(\d{4}-\d{2}-\d{2})\s+/, "$1T");
-  if (!/(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(iso)) {
-    return iso.slice(0, 16);
-  }
-  const dt = new Date(iso);
+  // Python's fromisoformat accepts hour-only offsets and offset seconds.
+  // Parse the clock as UTC and apply the offset explicitly for display only.
+  const zone = iso.match(/(?:Z|([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2}))?(?:[.,](\d+))?)$/i);
+  if (!zone) return iso.slice(0, 16);
+  const [, sign, hours = 0, minutes = 0, seconds = 0, fraction = ""] = zone;
+  const offsetMs = (hours * 3600 + minutes * 60 + Number(seconds)) * 1000
+    + Number(fraction.padEnd(3, "0").slice(0, 3));
+  const clock = iso.slice(0, zone.index).replace(",", ".");
+  const dt = new Date(Date.parse(clock + "Z") - (sign === "-" ? -offsetMs : offsetMs));
   if (Number.isNaN(dt.getTime())) {
     return iso.slice(0, 16);
   }
@@ -716,21 +721,12 @@ $("saveSchedule").onclick = async () => {
   const effTzMode = $("scTimezoneMode")?.value || "local";
   const effCustomTz = effTzMode === "custom" ? ($("scCustomTz")?.value || "") : "";
   const onceVal = $("scOnceAt")?.value || "";
-  let includeRunAt = true;
-  if (editingSchedule && editingScheduleOrigTrigger) {
-    const orig = editingScheduleOrigTrigger;
-    if (mode !== "once") {
-      includeRunAt = false;
-    } else if (
-      orig.mode === "once" &&
-      orig.hasSavedRunAt &&
-      onceVal === orig.displayedOnceAt &&
-      effTzMode === orig.timezoneMode &&
-      effCustomTz === orig.timezone
-    ) {
-      includeRunAt = false;
-    }
-  }
+  const orig = editingScheduleOrigTrigger;
+  // Clearing an unchanged, hidden custom zone would reset per-profile run history.
+  const includeTimezone = !orig || effTzMode !== orig.timezoneMode || effCustomTz !== orig.timezone;
+  const includeRunAt = !orig || (mode === "once" && (
+    orig.mode !== "once" || !orig.hasSavedRunAt || includeTimezone || onceVal !== orig.displayedOnceAt
+  ));
 
   const payload = {
     name,
@@ -745,8 +741,7 @@ $("saveSchedule").onclick = async () => {
     task_config: {
       ...(includeRunAt ? { run_at: onceVal } : {}),
       run_times: $("scMultiTimes")?.value || "",
-      timezone_mode: effTzMode,
-      timezone: effCustomTz,
+      ...(includeTimezone ? { timezone_mode: effTzMode, timezone: effCustomTz } : {}),
       jitter_minutes: Number($("scJitter")?.value || 0),
       retry_max_attempts: Number($("scRetryMax")?.value || 0),
       retry_delay_minutes: Number($("scRetryDelay")?.value || 5),
