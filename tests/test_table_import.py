@@ -957,6 +957,55 @@ def test_issue_108_table_import_ignores_stale_ua_by_default_and_supports_opt_in(
     assert p_keep["chromium_user_agent"] == stale_ua
 
 
+_REPORT_URL = "https://one.example/report?fields=name,price"
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        pytest.param(
+            {"startup_urls": f"one.example{sep}two.example"},
+            ["https://one.example", "https://two.example"],
+            id=f"bare-hosts-{label}",
+        )
+        for label, sep in (("comma", ","), ("comma-space", ", "), ("semicolon", ";"), ("pipe", "|"))
+    ] + [
+        pytest.param({key: [_REPORT_URL]}, [_REPORT_URL], id=key)
+        for key in ("open_tabs", "ext_open_urls", "启动网址")
+    ] + [
+        pytest.param(
+            {"startup_urls": [_REPORT_URL], **{f"metadata{i}": i for i in range(table_import.MAX_COLS)}},
+            [_REPORT_URL],
+            id="early-url-in-wide-record",
+        ),
+        pytest.param(
+            {"open_tabs": [_REPORT_URL], "extraUrl": "https://two.example/matrix;v=2"},
+            [_REPORT_URL, "https://two.example/matrix;v=2"],
+            id="merge-aliases",
+        ),
+        pytest.param(
+            {"startup_urls": "one.example, two.example/matrix;v=2?fields=name,price"},
+            ["https://one.example", "https://two.example/matrix;v=2?fields=name,price"],
+            id="legacy-list-with-url-punctuation",
+        ),
+    ],
+)
+def test_json_startup_urls_preview_and_commit(api, fields, expected):
+    payload = {"pasted_text": json.dumps([{"name": "import", **fields}], ensure_ascii=False)}
+    preview = api.post("/api/v1/import/table/preview", json=payload).raise_for_status().json()["data"]
+    assert preview["summary"]["error_rows"] == 0
+    assert preview["rows"][0]["startup_urls"] == expected
+
+    result = api.post(
+        "/api/v1/import/table/commit", json={**payload, "mapping": preview["mapping"]}
+    ).raise_for_status().json()["data"]
+    assert result["created"] == 1 and result["failed_count"] == 0
+    pid = result["created_profiles"][0]["id"]
+    saved = api.get(f"/api/v1/profiles/{pid}").raise_for_status().json()["data"]
+    assert saved["startup_page"] == "custom"
+    assert saved["startup_urls"] == expected
+
+
 def test_preserve_url_boundaries_across_json_csv_and_xlsx_round_trips(api):
     single_comma_url = "https://example.org/report?fields=name,price"
     semi_comma_url = "https://example.org/matrix;v=2?sort=asc,id"

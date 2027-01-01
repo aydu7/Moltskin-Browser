@@ -51,14 +51,9 @@ _SOURCE_LABELS: dict[str, str] = {
     "generic": "通用表格",
 }
 
-_URL_SCALAR_SPLIT_RE = re.compile(r"\s+|[,，;；|]+(?=\s*https?://)", re.I)
-
-_URL_JSON_KEYS = frozenset({
-    "extraurl", "extopenurls", "open_url", "openurl", "open_urls", "openurls",
-    "opentabs", "platformurl", "startup_url", "startupurl", "startup_urls",
-    "startupurls", "tab", "tabs", "taburl", "taburls", "url", "urls",
-    "website", "workbenchurl",
-})
+_URL_SCALAR_SPLIT_RE = re.compile(r"[\s，；|]+|[,;](?=\s|https?://)", re.I)
+_URL_HOSTS_RE = re.compile(r"(?:https?://)?[^/?#]*", re.I)
+_URL_JSON_KEYS = frozenset(_normalize_header_token(key) for key in _HEADER_ALIASES["startup_urls"])
 
 
 def _url_host_key(raw: str) -> str:
@@ -96,7 +91,13 @@ def _extend_json_url_items(target: list[str], raw_val: Any) -> None:
         except ValueError:
             pass
     for part in _URL_SCALAR_SPLIT_RE.split(text):
-        _push(part)
+        # Legacy lists may omit schemes and spaces ("a.example;b.example").
+        # Keep commas and semicolons inside the last URL's path, query or fragment.
+        prefix = _URL_HOSTS_RE.match(part)[0]
+        hosts = re.split(r"[,;]+", prefix)
+        hosts[-1] += part[len(prefix):]
+        for item in hosts:
+            _push(item)
 
 
 def _flatten_json_profile_record(rec: dict[str, Any]) -> tuple[dict[str, str], str]:
@@ -105,6 +106,13 @@ def _flatten_json_profile_record(rec: dict[str, Any]) -> tuple[dict[str, str], s
     hint = ""
     url_items: list[str] = []
     domain_items: list[str] = []
+
+    def _put_urls(value: Any, *, domain: bool = False) -> None:
+        target = domain_items if domain else url_items
+        _extend_json_url_items(target, value)
+        if target:
+            # Reserve the first URL column before parse_json_table applies MAX_COLS.
+            flat.setdefault("open_urls", "")
 
     def _put(key: str, val: Any, *, overwrite: bool = False) -> None:
         if val is None:
@@ -147,7 +155,7 @@ def _flatten_json_profile_record(rec: dict[str, Any]) -> tuple[dict[str, str], s
         _put("os", bfp.get("ostype") or bfp.get("os"))
         _put("userAgent", bfp.get("userAgent"))
         if isinstance(bfp.get("openTabs"), list):
-            _extend_json_url_items(url_items, bfp.get("openTabs"))
+            _put_urls(bfp["openTabs"])
 
     upc = rec.get("user_proxy_config")
     if isinstance(upc, dict):
@@ -189,11 +197,9 @@ def _flatten_json_profile_record(rec: dict[str, Any]) -> tuple[dict[str, str], s
             else:
                 _put("cookies", raw_v, overwrite=True)
             continue
-        if kl in ("domain_name", "domainname"):
-            _extend_json_url_items(domain_items, raw_v)
-            continue
-        if kl in _URL_JSON_KEYS:
-            _extend_json_url_items(url_items, raw_v)
+        token = _normalize_header_token(k)
+        if token in _URL_JSON_KEYS:
+            _put_urls(raw_v, domain=token == "domainname")
             continue
         if kl == "proxytype" and raw_v:
             _put("proxy_protocol", raw_v, overwrite=True)
