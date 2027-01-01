@@ -840,8 +840,13 @@ def export_profiles_table(
                 totp_val = "已配置"
 
         try:
-            urls_list = json.loads(r["startup_urls"] or "[]")
-            urls_str = ", ".join(str(u) for u in urls_list if u)
+            raw_urls = json.loads(r["startup_urls"] or "[]")
+            clean_urls = (
+                [str(u).strip() for u in raw_urls if u is not None and str(u).strip()]
+                if isinstance(raw_urls, list)
+                else []
+            )
+            urls_str = json.dumps(clean_urls, ensure_ascii=False) if clean_urls else ""
         except (TypeError, ValueError):
             urls_str = ""
         try:

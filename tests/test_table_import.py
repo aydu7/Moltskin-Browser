@@ -955,3 +955,97 @@ def test_issue_108_table_import_ignores_stale_ua_by_default_and_supports_opt_in(
     with db.session() as conn:
         p_keep = conn.execute("SELECT chromium_user_agent FROM profiles WHERE id=?", (p_keep_id,)).fetchone()
     assert p_keep["chromium_user_agent"] == stale_ua
+
+
+def test_preserve_url_boundaries_across_json_csv_and_xlsx_round_trips(api):
+    single_comma_url = "https://example.org/report?fields=name,price"
+    semi_comma_url = "https://example.org/matrix;v=2?sort=asc,id"
+    extra_comma_url = "https://shop.example.org/list?cols=id,sku"
+    expected_multi = [single_comma_url, semi_comma_url, extra_comma_url]
+
+    json_records = [
+        {"name": "rt-single", "startup_urls": [single_comma_url]},
+        {
+            "name": "rt-multi",
+            "domain_name": "example.org",
+            "extraUrl": extra_comma_url,
+            "browserFingerPrint": {"openTabs": [single_comma_url, semi_comma_url]},
+        },
+        {"name": "rt-empty", "startup_urls": []},
+    ]
+    pasted_json = json.dumps(json_records, ensure_ascii=False)
+
+    # 1. JSON preview + commit preserves comma/semicolon URL boundaries, order, multi-source merge, and empty list
+    prev_json = api.post("/api/v1/import/table/preview", json={"pasted_text": pasted_json}).raise_for_status().json()["data"]
+    assert prev_json["summary"]["error_rows"] == 0
+    assert prev_json["rows"][0]["startup_urls"] == [single_comma_url]
+    assert prev_json["rows"][1]["startup_urls"] == expected_multi
+    assert prev_json["rows"][2]["startup_urls"] == []
+
+    committed_json = api.post(
+        "/api/v1/import/table/commit",
+        json={"pasted_text": pasted_json, "mapping": prev_json["mapping"]},
+    ).raise_for_status().json()["data"]
+    assert committed_json["created"] == 3 and committed_json["failed_count"] == 0
+    created_ids = [p["id"] for p in committed_json["created_profiles"]]
+
+    by_name = {
+        api.get(f"/api/v1/profiles/{pid}").raise_for_status().json()["data"]["name"]: api.get(
+            f"/api/v1/profiles/{pid}"
+        ).raise_for_status().json()["data"]
+        for pid in created_ids
+    }
+    assert (by_name["rt-single"]["startup_page"], by_name["rt-single"]["startup_urls"]) == ("custom", [single_comma_url])
+    assert (by_name["rt-multi"]["startup_page"], by_name["rt-multi"]["startup_urls"]) == ("custom", expected_multi)
+    assert (by_name["rt-empty"]["startup_page"], by_name["rt-empty"]["startup_urls"]) == ("default", [])
+
+    # 2. CSV & XLSX table export -> preview -> commit round trips keep exact URL counts and ordering
+    ids_param = ",".join(created_ids)
+    csv_export = api.get(f"/api/v1/export/table?format=csv&ids={ids_param}").raise_for_status().content
+    xlsx_export = api.get(f"/api/v1/export/table?format=xlsx&ids={ids_param}").raise_for_status().content
+
+    for fmt, filename, content, mime in (
+        ("csv", "roundtrip.csv", csv_export, "text/csv"),
+        ("xlsx", "roundtrip.xlsx", xlsx_export, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    ):
+        prev_rt = api.post(
+            "/api/v1/import/table/preview",
+            files={"file": (filename, content, mime)},
+        ).raise_for_status().json()["data"]
+        assert prev_rt["summary"]["error_rows"] == 0, (fmt, prev_rt)
+        prev_by_name = {r["name"]: r["startup_urls"] for r in prev_rt["rows"]}
+        assert prev_by_name["rt-single"] == [single_comma_url], fmt
+        assert prev_by_name["rt-multi"] == expected_multi, fmt
+        assert prev_by_name["rt-empty"] == [], fmt
+
+        # Clear existing profiles before committing the exported table so names stay identical
+        for existing in api.get("/api/v1/profiles").raise_for_status().json()["data"]["items"]:
+            api.delete(f"/api/v1/profiles/{existing['id']}?delete_data=true").raise_for_status()
+
+        commit_rt = api.post(
+            "/api/v1/import/table/commit",
+            files={"file": (filename, content, mime)},
+        ).raise_for_status().json()["data"]
+        assert commit_rt["created"] == 3 and commit_rt["failed_count"] == 0, (fmt, commit_rt)
+        rt_by_name = {
+            p["name"]: p["startup_urls"]
+            for p in api.get("/api/v1/profiles").raise_for_status().json()["data"]["items"]
+        }
+        assert rt_by_name["rt-single"] == [single_comma_url], fmt
+        assert rt_by_name["rt-multi"] == expected_multi, fmt
+        assert rt_by_name["rt-empty"] == [], fmt
+
+    # 3. Blank JSON array items and legacy plain-text multi-URL formats (comma / semicolon / whitespace) still work
+    legacy_csv = (
+        "name,startup_urls\n"
+        "legacy-plain,\"https://a.example/one, https://b.example/two;https://c.example/three\"\n"
+        "blank-json-list,\"[\"\"\"\", \"\"   \"\"]\"\n"
+    )
+    prev_leg = api.post("/api/v1/import/table/preview", json={"pasted_text": legacy_csv}).raise_for_status().json()["data"]
+    assert prev_leg["summary"]["error_rows"] == 0
+    assert prev_leg["rows"][0]["startup_urls"] == [
+        "https://a.example/one",
+        "https://b.example/two",
+        "https://c.example/three",
+    ]
+    assert prev_leg["rows"][1]["startup_urls"] == []
